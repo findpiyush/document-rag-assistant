@@ -1,15 +1,10 @@
-from data_loader import load_all_documents
-from vectorstore import FaissVectorStore
+import logging
 from search import RAGSearch
 
 ## Example usage
 
 if __name__ == "__main__":
-    # docs = load_all_documents("data")
-    store = FaissVectorStore("faiss_store")
-    # store.build_from_documents(docs)
-    store.load()
-    # print(store.query("What is EC2?", top_k=3))
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
     rag_search = RAGSearch()
     query = "What is EC2?"

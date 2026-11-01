@@ -1,33 +1,34 @@
+import logging
 import os
 from dotenv import load_dotenv
+from embedding import EmbeddingPipeline, DEFAULT_MODEL
 from vectorstore import FaissVectorStore
 from langchain_groq import ChatGroq
 
 load_dotenv()
 groq_api_key = os.getenv("GROQ_API_KEY")
+logger = logging.getLogger(__name__)
 
 class RAGSearch:
-    def __init__(self, persist_dir="faiss_store", embedding_model="all-MiniLM-L6-v2",
+    def __init__(self, persist_dir="faiss_store", embedding_model=DEFAULT_MODEL,
                  llm_model="llama-3.1-8b-instant", groq_api_key=None):
         if groq_api_key is None:
             groq_api_key = os.getenv("GROQ_API_KEY")
 
-        self.vectorstore = FaissVectorStore(persist_dir, embedding_model)
+        self.vectorstore = FaissVectorStore(persist_dir, EmbeddingPipeline(model_name=embedding_model))
         # Load or build vectorstore
-        faiss_path = os.path.join(persist_dir, "faiss.index")
-        meta_path = os.path.join(persist_dir, "metadata.pkl")
-        if not (os.path.exists(faiss_path) and os.path.exists(meta_path)):
+        if not self.vectorstore.exists():
             from data_loader import load_all_documents
             docs = load_all_documents("data")
             self.vectorstore.build_from_documents(docs)
         else:
             self.vectorstore.load()
         self.llm = ChatGroq(groq_api_key=groq_api_key, model_name=llm_model)
-        print(f"[INFO] Groq LLM initialized: {llm_model}")
+        logger.info("Groq LLM initialized: %s", llm_model)
 
     def search_and_summarize(self, query: str, top_k: int = 5) -> str:
         results = self.vectorstore.query(query, top_k=top_k)
-        texts = [r["metadata"].get("text", "") for r in results if r["metadata"]]
+        texts = [r.text for r in results]
         context = "\n\n".join(texts)
         if not context:
             return "No relevant documents found."

@@ -1,79 +1,122 @@
+import json
+import logging
 import os
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import List, Any, Optional
 import faiss
 import numpy as np
-import pickle
-from typing import List, Any
-from sentence_transformers import SentenceTransformer
 from embedding import EmbeddingPipeline
 
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class SearchResult:
+    chunk_id: str
+    text: str
+    source: str
+    page: Optional[int]
+    score: float
+
+
 class FaissVectorStore:
-    def __init__(self, persist_dir: str = "faiss_store", embedding_model: str = "all-MiniLM-L6-v2", chunk_size: int = 1000, chunk_overlap: int = 200):
+    def __init__(self, persist_dir: str = "faiss_store", embedder: Optional[EmbeddingPipeline] = None):
         self.persist_dir = persist_dir
         os.makedirs(self.persist_dir, exist_ok=True)
+        self.embedder = embedder or EmbeddingPipeline()
         self.index = None
-        self.metadata = []
-        self.embedding_model = embedding_model
-        self.model = SentenceTransformer(embedding_model)
-        self.chunk_size = chunk_size
-        self.chunk_overlap = chunk_overlap
-        print(f"[INFO] Loaded embedding model: {embedding_model}")
+        self.chunks = []
+
+    def _path(self, name: str) -> str:
+        return os.path.join(self.persist_dir, name)
+
+    def exists(self) -> bool:
+        return all(os.path.exists(self._path(n)) for n in ("faiss.index", "chunks.jsonl", "index_info.json"))
 
     def build_from_documents(self, documents: List[Any]):
-        print(f"[INFO] Building vector store from {len(documents)} raw documents...")
-        emb_pipe = EmbeddingPipeline(model_name=self.embedding_model, chunk_size=self.chunk_size, chunk_overlap=self.chunk_overlap)
-        chunks = emb_pipe.chunk_documents(documents)
-        embeddings = emb_pipe.embed_chunks(chunks)
-        metadatas = [{"text": chunk.page_content} for chunk in chunks]
-        self.add_embeddings(np.array(embeddings).astype('float32'), metadatas)
+        logger.info("Building vector store from %d raw documents", len(documents))
+        chunks = self.embedder.chunk_documents(documents)
+        embeddings = self.embedder.embed_chunks(chunks)
+        records = [
+            {
+                "chunk_id": c.metadata["chunk_id"],
+                "source": c.metadata.get("source", ""),
+                "page": c.metadata.get("page"),
+                "chunk_index": c.metadata["chunk_index"],
+                "text": c.page_content,
+            }
+            for c in chunks
+        ]
+        self.index = None
+        self.chunks = []
+        self.add_embeddings(embeddings, records)
         self.save()
-        print(f"[INFO] Vector store built and saved to {self.persist_dir}")
 
-    def add_embeddings(self, embeddings: np.ndarray, metadatas: List[Any] = None):
-        dim = embeddings.shape[1]
+    def add_embeddings(self, embeddings: np.ndarray, records: List[dict]):
         if self.index is None:
-            self.index = faiss.IndexFlatL2(dim)
+            self.index = faiss.IndexFlatIP(embeddings.shape[1])
         self.index.add(embeddings)
-        if metadatas:
-            self.metadata.extend(metadatas)
-        print(f"[INFO] Added {embeddings.shape[0]} vectors to Faiss index.")
-
+        self.chunks.extend(records)
+        logger.info("Added %d vectors to Faiss index", embeddings.shape[0])
 
     # .index = searchable vectors
-    # .pkl = metadata for those vectors
+    # .jsonl = text and provenance for those vectors, one line per vector
+    # plain JSON on purpose: pickle.load would run any code the file contains
     def save(self):
-        faiss_path = os.path.join(self.persist_dir, "faiss.index")
-        meta_path = os.path.join(self.persist_dir, "metadata.pkl")
-        faiss.write_index(self.index, faiss_path)
-        with open(meta_path, "wb") as f:
-            pickle.dump(self.metadata, f)
-        print(f"[INFO] Saved Faiss index and metadata to {self.persist_dir}")
+        faiss.write_index(self.index, self._path("faiss.index"))
+        with open(self._path("chunks.jsonl"), "w", encoding="utf-8") as f:
+            for record in self.chunks:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        info = {
+            "embedding_model": self.embedder.model_name,
+            "revision": self.embedder.revision,
+            "dimension": self.embedder.dimension,
+            "chunk_size": self.embedder.chunk_size,
+            "chunk_overlap": self.embedder.chunk_overlap,
+            "num_chunks": len(self.chunks),
+            "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        with open(self._path("index_info.json"), "w", encoding="utf-8") as f:
+            json.dump(info, f, indent=2)
+        logger.info("Saved %d chunks to %s", len(self.chunks), self.persist_dir)
 
     def load(self):
-        faiss_path = os.path.join(self.persist_dir, "faiss.index") #vector store
-        meta_path = os.path.join(self.persist_dir, "metadata.pkl") #pickled python object file
+        with open(self._path("index_info.json"), encoding="utf-8") as f:
+            info = json.load(f)
+        if info["embedding_model"] != self.embedder.model_name or info["dimension"] != self.embedder.dimension:
+            raise ValueError(
+                f"Index in {self.persist_dir} was built with {info['embedding_model']} ({info['dimension']}d), "
+                f"but the configured model is {self.embedder.model_name} ({self.embedder.dimension}d). Rebuild it."
+            )
+        faiss_path = self._path("faiss.index") #vector store
         self.index = faiss.read_index(faiss_path)
-        with open(meta_path, "rb") as f: #load it in read byte mode
-            self.metadata = pickle.load(f)
-        print(f"[INFO] Loaded Faiss index and metadata from {self.persist_dir}")
+        with open(self._path("chunks.jsonl"), encoding="utf-8") as f:
+            self.chunks = [json.loads(line) for line in f if line.strip()]
+        logger.info("Loaded %d chunks from %s", len(self.chunks), self.persist_dir)
 
-    def search(self, query_embedding: np.ndarray, top_k: int = 5):
-        D, I = self.index.search(query_embedding, top_k)
+    def search(self, query_embedding: np.ndarray, top_k: int = 5) -> List[SearchResult]:
+        scores, ids = self.index.search(query_embedding, top_k)
         results = []
-        for idx, dist in zip(I[0], D[0]):
-            meta = self.metadata[idx] if idx < len(self.metadata) else None
-            results.append({"index": idx, "distance": dist, "metadata": meta})
+        for idx, score in zip(ids[0], scores[0]):
+            # faiss pads with -1 when top_k is bigger than the index
+            if idx < 0:
+                continue
+            c = self.chunks[idx]
+            results.append(SearchResult(c["chunk_id"], c["text"], c["source"], c["page"], float(score)))
         return results
 
-    def query(self, query_text: str, top_k: int = 5):
-        print(f"[INFO] Querying vector store for: '{query_text}'")
-        query_emb = self.model.encode([query_text]).astype('float32')
-        return self.search(query_emb, top_k=top_k)
+    def query(self, query_text: str, top_k: int = 5) -> List[SearchResult]:
+        logger.info("Querying vector store for: %r", query_text)
+        return self.search(self.embedder.embed_texts([query_text]), top_k=top_k)
 
 # Example usage
 if __name__ == "__main__":
     from data_loader import load_all_documents
+    logging.basicConfig(level=logging.INFO)
     docs = load_all_documents("data")
     store = FaissVectorStore("faiss_store")
     store.build_from_documents(docs)
     store.load()
-    print(store.query("What is EC2?", top_k=3))
+    for r in store.query("What is EC2?", top_k=3):
+        print(f"{r.score:.3f}  {r.source} p.{r.page}  {r.text[:80]!r}")
