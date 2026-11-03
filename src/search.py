@@ -1,44 +1,74 @@
 import logging
 import os
+import re
+from dataclasses import dataclass, field
+from typing import List, Tuple
 from dotenv import load_dotenv
-from embedding import EmbeddingPipeline, DEFAULT_MODEL
-from vectorstore import FaissVectorStore
-from langchain_groq import ChatGroq
+from langchain_core.messages import SystemMessage, HumanMessage
+from vectorstore import FaissVectorStore, SearchResult
 
 load_dotenv()
-groq_api_key = os.getenv("GROQ_API_KEY")
 logger = logging.getLogger(__name__)
 
+NO_ANSWER = "I don't know based on the provided documents."
+
+SYSTEM_PROMPT = f"""Answer the question using only the numbered context blocks.
+Cite every block you use inline with its number, like [1] or [2][3].
+If the context does not contain the answer, reply with exactly: {NO_ANSWER}"""
+
+# matches [1], [2][3] and [1, 2]; gpt-oss sometimes writes 【1】 instead
+CITATION = re.compile(r"[\[【](\d+(?:\s*,\s*\d+)*)[\]】]")
+
+
+@dataclass
+class Answer:
+    text: str
+    cited: List[SearchResult] = field(default_factory=list)
+    retrieved: List[SearchResult] = field(default_factory=list)
+    bad_citation: bool = False
+
+
+def format_context(results: List[SearchResult]) -> str:
+    blocks = []
+    for i, r in enumerate(results, start=1):
+        where = f"{r.source}, p. {r.page}" if r.page else r.source
+        blocks.append(f"[{i}] ({where})\n{r.text}")
+    return "\n\n".join(blocks)
+
+
+def parse_citations(text: str, num_blocks: int) -> Tuple[List[int], bool]:
+    """Block numbers cited in text, in order of first use, and whether any were out of range."""
+    cited, bad = [], False
+    for group in CITATION.findall(text):
+        for n in (int(x) for x in group.split(",")):
+            if not 1 <= n <= num_blocks:
+                bad = True
+            elif n not in cited:
+                cited.append(n)
+    return cited, bad
+
+
+def make_llm(model: str, temperature: float = 0.0):
+    from langchain_groq import ChatGroq
+    return ChatGroq(model=model, temperature=temperature, api_key=os.getenv("GROQ_API_KEY"))
+
+
 class RAGSearch:
-    def __init__(self, persist_dir="faiss_store", embedding_model=DEFAULT_MODEL,
-                 llm_model="llama-3.1-8b-instant", groq_api_key=None):
-        if groq_api_key is None:
-            groq_api_key = os.getenv("GROQ_API_KEY")
+    def __init__(self, vectorstore: FaissVectorStore, llm, min_score: float = 0.3):
+        self.vectorstore = vectorstore
+        self.llm = llm
+        self.min_score = min_score
 
-        self.vectorstore = FaissVectorStore(persist_dir, EmbeddingPipeline(model_name=embedding_model))
-        # Load or build vectorstore
-        if not self.vectorstore.exists():
-            from data_loader import load_all_documents
-            docs = load_all_documents("data")
-            self.vectorstore.build_from_documents(docs)
-        else:
-            self.vectorstore.load()
-        self.llm = ChatGroq(groq_api_key=groq_api_key, model_name=llm_model)
-        logger.info("Groq LLM initialized: %s", llm_model)
+    def answer(self, query: str, top_k: int = 5) -> Answer:
+        retrieved = self.vectorstore.query(query, top_k=top_k)
+        if not retrieved or retrieved[0].score < self.min_score:
+            logger.info("Best score below %.2f, skipping the LLM", self.min_score)
+            return Answer(NO_ANSWER, retrieved=retrieved)
 
-    def search_and_summarize(self, query: str, top_k: int = 5) -> str:
-        results = self.vectorstore.query(query, top_k=top_k)
-        texts = [r.text for r in results]
-        context = "\n\n".join(texts)
-        if not context:
-            return "No relevant documents found."
-        prompt = f"""Summarize the following context for the query: '{query}'\n\nContext:\n{context}\n\nSummary:"""
-        response = self.llm.invoke([prompt])
-        return response.content
-
-# Example usage
-if __name__ == "__main__":
-    rag_search = RAGSearch()
-    query = "how to create a store image task?"
-    summary = rag_search.search_and_summarize(query, top_k=3)
-    print("Summary:", summary)
+        messages = [
+            SystemMessage(SYSTEM_PROMPT),
+            HumanMessage(f"Context:\n{format_context(retrieved)}\n\nQuestion: {query}"),
+        ]
+        text = self.llm.invoke(messages).content.strip()
+        numbers, bad = parse_citations(text, len(retrieved))
+        return Answer(text, [retrieved[n - 1] for n in numbers], retrieved, bad)

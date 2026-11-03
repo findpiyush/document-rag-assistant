@@ -2,16 +2,14 @@ import logging
 from typing import List, Any
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 import numpy as np
+from config import EMBEDDING_MODEL, EMBEDDING_REVISION
 from data_loader import load_all_documents
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-DEFAULT_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
-
 
 class EmbeddingPipeline:
-    def __init__(self, model_name: str = DEFAULT_MODEL, revision: str = DEFAULT_REVISION,
+    def __init__(self, model_name: str = EMBEDDING_MODEL, revision: str = EMBEDDING_REVISION,
                  chunk_size: int = 1000, chunk_overlap: int = 200, model=None):
         self.model_name = model_name
         self.revision = revision
