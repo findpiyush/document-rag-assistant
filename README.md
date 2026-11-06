@@ -1,4 +1,4 @@
-$${\color{#000090}\huge\mathtt{Document\ RAG\ Assistant}}$$
+$${\color{#1f6feb}\huge\mathtt{Document\ RAG\ Assistant}}$$
 
 # Retrieval-Augmented Generation Pipeline
 
